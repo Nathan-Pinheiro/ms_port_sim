@@ -1,0 +1,88 @@
+﻿section;metric;value;unit
+Configuration;Map;matosinhos;
+Configuration;Port configuration;default;
+Configuration;Traffic profile;Medium regional port;
+Configuration;Map scale;3× (3×3 cells per source tile);factor
+Configuration;Map dimensions;20×20 source tiles (60×60 simulated cells);
+Configuration;Scale relative to a boat;"1 cell ≈ 1 small boat (< 12–15 m); medium boat: 2×1 cells; large boat: 3×2 cells.";
+Configuration;Boat scale;1.0;factor
+Configuration;Estimated traffic - small boats (coastal / artisanal, < 12–15 m);15 to 40;boats/day
+Configuration;Estimated traffic - medium boats (coastal trawler / seiner, ~15–24 m);5 to 15;boats/day
+Configuration;Estimated traffic - large boats (deep-sea / freezer, 24 m+);1 to 4;boats/day
+Configuration;Generated at;2026-12-09T10:04:18+00:00;
+Data;Simulation interval;07:00-21:00 (14 h);
+Data;Simulation step;300 steps/hour (4200 steps total);
+Data;Average fish per boat;50;units
+Data;Fish quantity standard deviation;5.0;units
+Data;Fish price;5.0;€/unit
+Data;Fuel price;1.5;€/unit
+Data;Fish unloading speed;0.04;fraction per step
+Data;Refuel speed;0.02;fraction per step
+Data;Initial fuel;10% to 90% of capacity;
+Data;Refuel threshold;95% of capacity;
+Data;Random seed;42;
+Infrastructure;Fuel stations;6;units
+Infrastructure;Deposit stations;2;units
+Infrastructure;Artificial land cells;29;cells
+Infrastructure;Unit cost of a fuel station;10000000;€
+Infrastructure;Total cost of fuel stations;60000000;€
+Infrastructure;Unit cost of a deposit station;20000000;€
+Infrastructure;Total cost of deposit stations;40000000;€
+Infrastructure;Unit cost of artificial land;1000000;€
+Infrastructure;Total cost of artificial land;29000000;€
+Infrastructure;Total port investment;129000000;€
+Assets;D1 (deposit, column 8, row 7);"0 units of fish; 0 € revenue; 0 boats; 0 service events";
+Assets;D2 (deposit, column 6, row 8);"912 units of fish; 4 560 € revenue; 18 boats; 356 service events";
+Assets;F1 (fuel, column 5, row 10);"982 units of fuel; 1 473 € revenue; 18 boats; 491 service events";
+Assets;F2 (fuel, column 5, row 12);"0 units of fuel; 0 € revenue; 0 boats; 0 service events";
+Assets;F3 (fuel, column 10, row 12);"0 units of fuel; 0 € revenue; 0 boats; 0 service events";
+Assets;F4 (fuel, column 11, row 12);"0 units of fuel; 0 € revenue; 0 boats; 0 service events";
+Assets;F5 (fuel, column 5, row 13);"0 units of fuel; 0 € revenue; 0 boats; 0 service events";
+Assets;F6 (fuel, column 10, row 13);"0 units of fuel; 0 € revenue; 0 boats; 0 service events";
+Results;Planned arrivals - small boats (coastal / artisanal, < 12–15 m);35;boats
+Results;Planned arrivals - medium boats (coastal trawler / seiner, ~15–24 m);5;boats
+Results;Planned arrivals - large boats (deep-sea / freezer, 24 m+);2;boats
+Results;Fish deposited;912;units
+Results;Fuel dispensed;982.0;units
+Results;Fish revenue;4560.0;€
+Results;Fuel revenue;1473.0;€
+Results;Total gross revenue;6033.0;€
+Results;Amount paid for deposited fish;4560.0;€
+Results;Amount paid for dispensed fuel;1473.0;€
+Results;Initial investment;129000000;€
+Estimates;Average observed revenue per hour;430.92857142857144;€/hour
+Estimates;Estimated daily revenue;6033.0;€/day
+Estimates;Estimated annual revenue;2202045.0;€/year
+Estimates;Estimated time since opening (days);21382.39681750373;days
+Estimates;Estimated time since opening (years);58.581909089051315;years
+Estimates;Estimated time remaining after this day;21381.39681750373;days
+Estimates;Annual revenue / initial investment;1.7070116279069767;%
+Estimates;Profitability assumption;"Projection of observed revenue over a 14-hour day, repeated 365 days a year; excluding operating costs.";
+Revenue per interval;07:00-07:30;240.0;€
+Revenue per interval;07:30-08:00;59.0;€
+Revenue per interval;08:00-08:30;329.0;€
+Revenue per interval;08:30-09:00;412.0;€
+Revenue per interval;09:00-09:30;571.0;€
+Revenue per interval;09:30-10:00;36.0;€
+Revenue per interval;10:00-10:30;250.0;€
+Revenue per interval;10:30-11:00;99.0;€
+Revenue per interval;11:00-11:30;0.0;€
+Revenue per interval;11:30-12:00;70.0;€
+Revenue per interval;12:00-12:30;238.0;€
+Revenue per interval;12:30-13:00;0.0;€
+Revenue per interval;13:00-13:30;0.0;€
+Revenue per interval;13:30-14:00;0.0;€
+Revenue per interval;14:00-14:30;0.0;€
+Revenue per interval;14:30-15:00;269.0;€
+Revenue per interval;15:00-15:30;211.0;€
+Revenue per interval;15:30-16:00;750.0;€
+Revenue per interval;16:00-16:30;398.0;€
+Revenue per interval;16:30-17:00;283.0;€
+Revenue per interval;17:00-17:30;590.0;€
+Revenue per interval;17:30-18:00;438.0;€
+Revenue per interval;18:00-18:30;378.0;€
+Revenue per interval;18:30-19:00;355.0;€
+Revenue per interval;19:00-19:30;57.0;€
+Revenue per interval;19:30-20:00;0.0;€
+Revenue per interval;20:00-20:30;0.0;€
+Revenue per interval;20:30-21:00;0.0;€

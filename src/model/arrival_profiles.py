@@ -4,17 +4,17 @@ import random
 
 
 PORT_TYPE_LABELS = {
-    "local": "Petit port local / abri",
-    "regional": "Port régional moyen",
-    "structured": "Grand port de pêche structuré",
+    "local": "Small local port / shelter",
+    "regional": "Medium regional port",
+    "structured": "Large structured fishing port",
 }
 
 DEFAULT_PORT_TYPE = "regional"
 
 BOAT_SIZE_LABELS = {
-    1: "petits bateaux (côtier / artisanal, < 12–15 m)",
-    2: "moyens bateaux (chalutier côtier / senneur, ~15–24 m)",
-    3: "grands bateaux (hauturier / congélateur, 24 m+)",
+    1: "small boats (coastal / artisanal, < 12–15 m)",
+    2: "medium boats (coastal trawler / seiner, ~15–24 m)",
+    3: "large boats (deep-sea / freezer, 24 m+)",
 }
 
 PORT_DAILY_ARRIVALS: dict[str, dict[int, tuple[int, int]]] = {

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
+from dataclasses import dataclass, field
 
 from mesa import Agent, Model
 from mesa.space import PropertyLayer, SingleGrid
@@ -26,6 +27,30 @@ from model.scenario import (
     Scenario,
 )
 from model.tiles.deposit_zone import DepositZone
+
+
+@dataclass(eq=False)
+class StationStats:
+    """Internal activity counters for one built station tile."""
+
+    station_id: str
+    kind: str
+    row: int
+    column: int
+    units: float = 0.0
+    revenue: float = 0.0
+    service_events: int = 0
+    boat_names: set[str] = field(default_factory=set)
+    revenue_per_interval: list[float] = field(default_factory=list)
+    _last_interval_revenue: float = 0.0
+
+    @property
+    def boat_count(self) -> int:
+        return len(self.boat_names)
+
+    @property
+    def tile_label(self) -> str:
+        return f"column {self.column}, row {self.row}"
 
 
 class World(Model):
@@ -98,6 +123,14 @@ class World(Model):
             simulation_start_hour=self.SIMULATION_START_HOUR,
             simulation_end_hour=self.SIMULATION_END_HOUR,
         )
+        self.scheduled_arrivals_by_size = {
+            size: sum(
+                arrival_size == size
+                for arrivals in self._arrival_schedule.values()
+                for arrival_size in arrivals
+            )
+            for size in (1, 2, 3)
+        }
         self._pending_boat_sizes: deque[int] = deque()
         self.fish_amount = scenario.fish_amount
         self.fish_standard_deviation = scenario.fish_standard_deviation
@@ -125,6 +158,16 @@ class World(Model):
                 scenario.map_name, scenario.port_config_name
             )["tiles"]
         fused_tiles = fuse_tiles(area_tiles, port_tiles)
+        # Keep the source layers so reports can draw the empty and built maps.
+        self.area_tiles = area_tiles
+        self.port_tiles = port_tiles
+        self.fused_tiles = fused_tiles
+        self.map_scale = scenario.scale
+        self.station_stats = self._build_station_stats(fused_tiles)
+        self._station_lookup = {
+            (record.kind, record.row, record.column): record
+            for record in self.station_stats
+        }
 
         self.fuel_station_count = self._count_tiles(
             fused_tiles, self.FUEL_STATION
@@ -150,8 +193,12 @@ class World(Model):
         self.total_boats_serviced = 0
         self.boats_spawned = 0
         self.revenue_per_interval: list[float] = []
+        self.deposit_revenue_per_interval: list[float] = []
+        self.fuel_revenue_per_interval: list[float] = []
         self.current_interval_revenue = 0.0
         self._last_total_revenue = 0.0
+        self._last_deposit_revenue = 0.0
+        self._last_fuel_revenue = 0.0
         self.flow_fields: dict = {}
         # Exclusive access-cell reservations for boats heading to deposit.
         self.deposit_reservations: dict[
@@ -244,6 +291,123 @@ class World(Model):
     ) -> int:
         """Count individual tiles of a given terrain value."""
         return sum(1 for row in tiles for cell in row if cell == value)
+
+    def _build_station_stats(
+        self, tiles: tuple[tuple[int, ...], ...]
+    ) -> list[StationStats]:
+        """Create one counter per source station tile, in reading order."""
+        groups: dict[str, list[tuple[int, int]]] = {
+            "deposit": [],
+            "fuel": [],
+        }
+        for row, values in enumerate(tiles):
+            for column, value in enumerate(values):
+                if value == self.DEPOSIT_STATION:
+                    groups["deposit"].append((row, column))
+                elif value == self.FUEL_STATION:
+                    groups["fuel"].append((row, column))
+
+        records: list[StationStats] = []
+        for kind, prefix in (("deposit", "D"), ("fuel", "F")):
+            for index, (row, column) in enumerate(
+                sorted(groups[kind]), start=1
+            ):
+                records.append(
+                    StationStats(
+                        station_id=f"{prefix}{index}",
+                        kind=kind,
+                        row=row,
+                        column=column,
+                    )
+                )
+        return records
+
+    def station_records(
+        self, kind: str | None = None
+    ) -> list[StationStats]:
+        if kind is None:
+            return list(self.station_stats)
+        return [
+            record for record in self.station_stats if record.kind == kind
+        ]
+
+    def station_record(
+        self, kind: str, row: int, column: int
+    ) -> StationStats | None:
+        return self._station_lookup.get((kind, row, column))
+
+    def _nearest_station_record(
+        self, boat: Boat, kind: str
+    ) -> StationStats | None:
+        """Return the source station the boat is currently serving."""
+        if boat.position is None:
+            return None
+        scale = self.map_scale
+        terrain = self.grid.properties["terrain"].data
+        expected = (
+            self.DEPOSIT_STATION
+            if kind == "deposit"
+            else self.FUEL_STATION
+        )
+        access = (
+            self.DEPOSIT_ADJACENT
+            if kind == "deposit"
+            else self.FUEL_ADJACENT
+        )
+
+        def record_at(nx: int, ny: int) -> StationStats | None:
+            row = (self.grid.height - 1 - ny) // scale
+            column = nx // scale
+            return self._station_lookup.get((kind, row, column))
+
+        found: set[StationStats] = set()
+        for cell_x, cell_y in boat.occupied_cells():
+            for nx, ny in (
+                (cell_x, cell_y),
+                (cell_x - 1, cell_y),
+                (cell_x + 1, cell_y),
+                (cell_x, cell_y - 1),
+                (cell_x, cell_y + 1),
+            ):
+                if self.grid.out_of_bounds((nx, ny)):
+                    continue
+                terrain_value = terrain[nx][ny]
+                if terrain_value == expected:
+                    record = record_at(nx, ny)
+                    if record is not None:
+                        found.add(record)
+                elif terrain_value == access:
+                    # A boat can serve from the access water tile: the station
+                    # itself is one cell further away from the hull.
+                    for ax, ay in (
+                        (nx - 1, ny),
+                        (nx + 1, ny),
+                        (nx, ny - 1),
+                        (nx, ny + 1),
+                    ):
+                        if self.grid.out_of_bounds((ax, ay)):
+                            continue
+                        if terrain[ax][ay] != expected:
+                            continue
+                        record = record_at(ax, ay)
+                        if record is not None:
+                            found.add(record)
+        if not found:
+            return None
+        if len(found) == 1:
+            return next(iter(found))
+
+        def centre(record: StationStats) -> tuple[float, float]:
+            return (
+                record.column * scale + (scale - 1) / 2,
+                (len(self.fused_tiles) - 1 - record.row) * scale
+                + (scale - 1) / 2,
+            )
+
+        return min(
+            found,
+            key=lambda record: math.dist(boat.position, centre(record)),
+        )
 
     def _build_scaled_tiles(self, source_tiles, map_scale: int):
         source_height = len(source_tiles)
@@ -946,6 +1110,35 @@ class World(Model):
         if (self.steps + 1) % self.STEPS_PER_REVENUE_INTERVAL == 0:
             self.revenue_per_interval.append(self.current_interval_revenue)
             self.current_interval_revenue = 0.0
+            deposit_revenue = self.deposit_revenue
+            fuel_revenue = self.fuel_station_revenue
+            self.deposit_revenue_per_interval.append(
+                deposit_revenue - self._last_deposit_revenue
+            )
+            self.fuel_revenue_per_interval.append(
+                fuel_revenue - self._last_fuel_revenue
+            )
+            self._last_deposit_revenue = deposit_revenue
+            self._last_fuel_revenue = fuel_revenue
+            for record in self.station_stats:
+                record.revenue_per_interval.append(
+                    record.revenue - record._last_interval_revenue
+                )
+                record._last_interval_revenue = record.revenue
+
+    def arrival_counts_per_interval(self) -> dict[int, list[int]]:
+        """Planned boat arrivals per 30-minute interval, split by size."""
+        interval_steps = self.STEPS_PER_REVENUE_INTERVAL
+        count = max(
+            1,
+            self.SIMULATION_HOURS * 60 // self.REVENUE_INTERVAL_MINUTES,
+        )
+        counts = {size: [0] * count for size in (1, 2, 3)}
+        for step, sizes in self._arrival_schedule.items():
+            index = min(step // interval_steps, count - 1)
+            for size in sizes:
+                counts[size][index] += 1
+        return counts
 
     @property
     def simulation_time(self) -> str:
@@ -1074,6 +1267,12 @@ class World(Model):
                 revenue = unloaded * self.fish_price
                 self.total_reimbursed_price += revenue
                 self.score += revenue
+                station = self._nearest_station_record(boat, "deposit")
+                if station is not None:
+                    station.units += unloaded
+                    station.revenue += revenue
+                    station.service_events += 1
+                    station.boat_names.add(boat.name)
                 serviced = True
 
         if boat.fish <= 0:
@@ -1093,8 +1292,15 @@ class World(Model):
                 )
                 boat.fuel += refilled
                 self.total_fuel_refilled += refilled
-                self.total_fuel_paid += refilled * self.fuel_price
-                self.score -= refilled * self.fuel_price
+                fuel_cost = refilled * self.fuel_price
+                self.total_fuel_paid += fuel_cost
+                self.score -= fuel_cost
+                station = self._nearest_station_record(boat, "fuel")
+                if station is not None:
+                    station.units += refilled
+                    station.revenue += fuel_cost
+                    station.service_events += 1
+                    station.boat_names.add(boat.name)
                 serviced = True
 
         if serviced:

@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import base64
+import csv
+import io
+
 import solara
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from mesa.visualization.components import PropertyLayerStyle
 from mesa.visualization.mpl_space_drawing import draw_property_layers
@@ -19,6 +24,7 @@ from model.scenario import (
     Scenario,
 )
 from model.visualization.boat_portrayal import draw_boats
+from reporting import build_station_figure, create_simulation_report
 
 water_color = "#1f77b4"
 earth_color = "#8fbc8f"
@@ -80,22 +86,109 @@ def propertylayer_portrayal(layer):
 
 
 @solara.component
-def space_component(model):
-    """Terrain, then vector boats on top of it."""
+def space_component(model, selected_station=None, on_select_station=None):
+    """Terrain, vector boats, and clickable numbered station tiles."""
     update_counter.get()
 
     space = model.grid
-    fig = Figure(figsize=(9, 9))
-    ax = fig.add_subplot()
+    # The Figure and its axes fill the whole canvas, so the PNG maps 1:1 onto
+    # the grid. The HTML overlay below can then position station buttons by
+    # simple percentages.
+    fig = Figure(
+        figsize=(space.width * 0.12, space.height * 0.12),
+        dpi=100,
+    )
+    ax = fig.add_axes([0, 0, 1, 1])
 
     draw_property_layers(space, propertylayer_portrayal, ax=ax)
     ax.set_xlim(-0.5, space.width - 0.5)
     ax.set_ylim(-0.5, space.height - 0.5)
     ax.set_aspect("equal")
+    ax.set_axis_off()
 
     draw_boats(ax, model)
 
-    solara.FigureMatplotlib(fig, format="png", bbox_inches="tight")
+    FigureCanvasAgg(fig)
+    buffer = io.BytesIO()
+    fig.savefig(
+        buffer,
+        format="png",
+        dpi=100,
+        bbox_inches=None,
+        facecolor="white",
+    )
+    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+
+    scale = model.map_scale
+    with solara.Column(
+        style={
+            "position": "relative",
+            "width": "100%",
+            "maxWidth": "860px",
+            "alignSelf": "flex-start",
+        }
+    ):
+        solara.HTML(
+            tag="div",
+            style="width:100%;line-height:0",
+            unsafe_innerHTML=(
+                "<img src='data:image/png;base64,"
+                f"{encoded}' alt='Carte du port' "
+                "style='width:100%;height:auto;display:block;' />"
+            ),
+        )
+        if on_select_station is None:
+            return
+        for record in model.station_stats:
+            key = (record.kind, record.row, record.column)
+            selected = selected_station == key
+            left = record.column * scale / space.width
+            top = record.row * scale / space.height
+            width = scale / space.width
+            height = scale / space.height
+
+            def select_station(key=key, selected=selected):
+                on_select_station(None if selected else key)
+
+            solara.Button(
+                record.station_id,
+                on_click=select_station,
+                style={
+                    "position": "absolute",
+                    "left": f"{left * 100:.4f}%",
+                    "top": f"{top * 100:.4f}%",
+                    "width": f"{width * 100:.4f}%",
+                    "height": f"{height * 100:.4f}%",
+                    "minWidth": "0",
+                    "padding": "0",
+                    "margin": "0",
+                    "borderRadius": "3px",
+                    "backgroundColor": (
+                        deposit_color
+                        if record.kind == "deposit"
+                        else fuel_color
+                    ),
+                    "border": (
+                        "2px solid #e07b00"
+                        if selected
+                        else "1px solid rgba(23, 74, 110, 0.45)"
+                    ),
+                    "color": (
+                        "#12324a"
+                        if record.kind == "deposit"
+                        else "#ffffff"
+                    ),
+                    "fontSize": "clamp(7px, 0.9vw, 12px)",
+                    "fontWeight": "700",
+                    "lineHeight": "1",
+                    "letterSpacing": "0",
+                    "textTransform": "none",
+                    "boxShadow": "0 0 0 2px rgba(224, 123, 0, 0.35)"
+                    if selected
+                    else "none",
+                    "zIndex": "6",
+                },
+            )
 
 
 @solara.component
@@ -237,6 +330,114 @@ def prices_component(model):
             revenues_component(model)
 
 
+@solara.component
+def station_panel_component(model, selection):
+    """Real-time internal data of the station selected on the map."""
+    update_counter.get()
+    with solara.Card("Asset"):
+        if selection is None:
+            solara.Markdown(
+                "Click a **D…** (deposit) or **F…** (fuel) station on the map "
+                "to display its internal data in real time."
+            )
+            return
+        kind, row, column = selection
+        record = model.station_record(kind, row, column)
+        if record is None:
+            solara.Markdown(
+                "This station does not exist in the current simulation."
+            )
+            return
+        kind_label = (
+            "Fish deposit"
+            if kind == "deposit"
+            else "Fuel station"
+        )
+        unit_label = (
+            "Fish deposited"
+            if kind == "deposit"
+            else "Fuel dispensed"
+        )
+        solara.Markdown(
+            f"**{record.station_id} — {kind_label}**\n\n"
+            f"- Tile: {record.tile_label}\n"
+            f"- {unit_label}: {record.units:.2f} units\n"
+            f"- Revenue: {record.revenue:,.2f} €\n"
+            f"- Boats served: {record.boat_count}\n"
+            f"- Service events: {record.service_events}"
+        )
+        solara.FigureMatplotlib(
+            build_station_figure(
+                model,
+                kind,
+                selected=(kind, row, column),
+                figsize=(3.2, 2.2),
+            ),
+            format="png",
+            bbox_inches="tight",
+        )
+
+
+@solara.component
+def completion_report_component(model, scenario):
+    update_counter.get()
+    report_model_id = solara.use_reactive(id(model))
+    report_files = solara.use_reactive(None)
+    report_error = solara.use_reactive("")
+
+    def generate_report() -> None:
+        if report_model_id.value != id(model):
+            report_model_id.set(id(model))
+            report_files.set(None)
+            report_error.set("")
+            return
+        if (
+            model.steps < model.MAX_STEPS
+            or report_files.value is not None
+            or report_error.value
+        ):
+            return
+        try:
+            csv_path, pdf_path = create_simulation_report(model, scenario)
+            report_files.set(
+                (
+                    csv_path.name,
+                    csv_path.read_bytes(),
+                    pdf_path.name,
+                    pdf_path.read_bytes(),
+                )
+            )
+        except (OSError, ValueError, csv.Error) as exc:
+            report_error.set(str(exc) or type(exc).__name__)
+
+    solara.use_effect(generate_report, [id(model), model.steps])
+
+    if model.steps < model.MAX_STEPS:
+        return
+
+    with solara.Card("End-of-day report"):
+        if report_error.value:
+            solara.Markdown(
+                f"Report generation failed: {report_error.value}"
+            )
+        elif report_files.value is None:
+            solara.Markdown("Generating CSV and PDF files...")
+        else:
+            csv_name, csv_data, pdf_name, pdf_data = report_files.value
+            solara.FileDownload(
+                data=csv_data,
+                filename=csv_name,
+                label="Download CSV",
+                mime_type="text/csv",
+            )
+            solara.FileDownload(
+                data=pdf_data,
+                filename=pdf_name,
+                label="Download PDF",
+                mime_type="application/pdf",
+            )
+
+
 def build_model(scenario: Scenario) -> World:
     """Create a world with no boats; arrivals come from the daily schedule."""
     return World(scenario, demo_boat_fish=None)
@@ -287,6 +488,7 @@ def Page():
     selected_port_type = solara.use_reactive(model.value.port_type)
     configs = map_io.list_port_configs(selected_map.value)
     port_message = solara.use_reactive("")
+    selected_station = solara.use_reactive(None)
 
     def on_map_change(name: str) -> None:
         selected_map.set(name)
@@ -327,6 +529,7 @@ def Page():
             return
         model_parameters.set({"scenario": scenario})
         model.set(new_model)
+        selected_station.set(None)
         port_message.set(
             f"Loaded {selected_map.value} / {selected_config.value}"
         )
@@ -421,6 +624,10 @@ def Page():
             )
         estimates_component(model.value)
         prices_component(model.value)
+        completion_report_component(
+            model.value,
+            model_parameters.value["scenario"],
+        )
         # Information stays at the bottom of the sidebar.
         with solara.Card("Information"):
             ShowSteps(model.value)
@@ -434,15 +641,20 @@ def Page():
         }
     ):
         with solara.Column(style={"flex": "1", "minWidth": "0"}):
-            space_component(model.value)
+            space_component(
+                model.value,
+                selected_station.value,
+                selected_station.set,
+            )
         with solara.Column(
             style={
-                "width": "250px",
+                "width": "300px",
                 "flexShrink": "0",
                 "padding": "8px",
             }
         ):
             time_component(model.value)
+            station_panel_component(model.value, selected_station.value)
             solara.Markdown("#### Revenue per 30 min")
             revenue_curve_component(model.value)
 
