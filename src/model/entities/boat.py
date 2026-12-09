@@ -61,6 +61,9 @@ class Boat(Agent):
             fuel_capacity if initial_fuel is None else initial_fuel
         )
         self.fish: int = fish
+        self.unload_duration_minutes: float | None = None
+        self.unload_initial_fish: int = 0
+        self.unload_progress_kg = 0.0
         if not 0 <= self.fuel <= fuel_capacity:
             raise ValueError("initial_fuel must be between zero and fuel_capacity")
         if not 0 <= fish <= capacity:
