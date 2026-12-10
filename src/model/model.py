@@ -18,11 +18,15 @@ from model.entities.boat import (
     MOVE_BLOCKED,
     MOVE_MOVED,
 )
-from model.arrival_profiles import build_daily_arrival_schedule
+from model.arrival_profiles import (
+    build_daily_arrival_schedule,
+    resolve_arrival_profile,
+)
 from model.map_io import fuse_tiles, load_map, load_port_config
 from model.pathfinding import generate_flow_field
 from model.scenario import (
     DEFAULT_FISH_UNLOAD_FACTOR,
+    DEFAULT_FISH_UNLOAD_DURATION_MINUTES_BY_SIZE,
     DEFAULT_FUEL_REFILL_FACTOR,
     Scenario,
 )
@@ -80,8 +84,8 @@ class World(Model):
 
     NAVIGABLE = frozenset({WATER, ENTRY_EXIT, FUEL_ADJACENT, DEPOSIT_ADJACENT})
     STEPS_PER_HOUR = 300
-    SIMULATION_START_HOUR = 7
-    SIMULATION_END_HOUR = 21
+    SIMULATION_START_HOUR = 0
+    SIMULATION_END_HOUR = 24
     SIMULATION_HOURS = SIMULATION_END_HOUR - SIMULATION_START_HOUR
     MAX_STEPS = STEPS_PER_HOUR * SIMULATION_HOURS
     REVENUE_INTERVAL_MINUTES = 30
@@ -115,13 +119,37 @@ class World(Model):
         self.initial_fuel_max_ratio = scenario.initial_fuel_max_ratio
         self.fish_unload_factor = scenario.fish_unload_factor
         self.fuel_refill_factor = scenario.fuel_refill_factor
-        self.port_type = scenario.port_type
-        self._arrival_schedule = build_daily_arrival_schedule(
+        if scenario.area_tiles is not None and scenario.port_tiles is not None:
+            area_payload = None
+            area_tiles = scenario.area_tiles
+            port_tiles = scenario.port_tiles
+        else:
+            area_payload = load_map(scenario.map_name)
+            area_tiles = area_payload["tiles"]
+            port_tiles = load_port_config(
+                scenario.map_name, scenario.port_config_name
+            )["tiles"]
+
+        arrival_profile = resolve_arrival_profile(
             scenario.port_type,
+            map_payload=area_payload,
+        )
+        self.port_type = arrival_profile.port_type
+        self.port_type_label = arrival_profile.label
+        self.daily_arrival_ranges = arrival_profile.daily_arrivals
+        self.hourly_arrival_weights = arrival_profile.hourly_weights
+        self.minute_arrival_weights_by_size = (
+            arrival_profile.minute_weights_by_size
+        )
+        self._arrival_schedule = build_daily_arrival_schedule(
+            self.port_type,
             self.random,
             steps_per_hour=self.STEPS_PER_HOUR,
             simulation_start_hour=self.SIMULATION_START_HOUR,
             simulation_end_hour=self.SIMULATION_END_HOUR,
+            daily_arrivals=self.daily_arrival_ranges,
+            hourly_weights=self.hourly_arrival_weights,
+            minute_weights_by_size=self.minute_arrival_weights_by_size,
         )
         self.scheduled_arrivals_by_size = {
             size: sum(
@@ -149,14 +177,6 @@ class World(Model):
         self.map_name = scenario.map_name
         self.port_config_name = scenario.port_config_name
 
-        if scenario.area_tiles is not None and scenario.port_tiles is not None:
-            area_tiles = scenario.area_tiles
-            port_tiles = scenario.port_tiles
-        else:
-            area_tiles = load_map(scenario.map_name)["tiles"]
-            port_tiles = load_port_config(
-                scenario.map_name, scenario.port_config_name
-            )["tiles"]
         fused_tiles = fuse_tiles(area_tiles, port_tiles)
         # Keep the source layers so reports can draw the empty and built maps.
         self.area_tiles = area_tiles
@@ -930,9 +950,12 @@ class World(Model):
 
     def spawn_boats(self) -> list[Boat]:
         """Spawn scheduled arrivals, retaining boats while the entrance is busy."""
-        self._pending_boat_sizes.extend(
-            self._arrival_schedule.pop(self.steps, ())
+        schedule_step = max(0, self.steps - 1)
+        due_steps = sorted(
+            step for step in self._arrival_schedule if step <= schedule_step
         )
+        for step in due_steps:
+            self._pending_boat_sizes.extend(self._arrival_schedule.pop(step))
 
         spawned = []
         pending_count = len(self._pending_boat_sizes)
@@ -1096,7 +1119,6 @@ class World(Model):
                 self._remove_boat(boat)
 
         self._record_revenue()
-        self.steps += 1
         if self.steps >= self.MAX_STEPS:
             self.running = False
 
@@ -1107,7 +1129,10 @@ class World(Model):
             current_total - self._last_total_revenue
         )
         self._last_total_revenue = current_total
-        if (self.steps + 1) % self.STEPS_PER_REVENUE_INTERVAL == 0:
+        if (
+            self.steps > 0
+            and self.steps % self.STEPS_PER_REVENUE_INTERVAL == 0
+        ):
             self.revenue_per_interval.append(self.current_interval_revenue)
             self.current_interval_revenue = 0.0
             deposit_revenue = self.deposit_revenue
@@ -1146,7 +1171,7 @@ class World(Model):
         total_minutes = (
             self.SIMULATION_START_HOUR * 60
             + self.steps * 60 // self.STEPS_PER_HOUR
-        )
+        ) % (24 * 60)
         hours_24, minutes = divmod(total_minutes, 60)
         hours_12 = hours_24 % 12 or 12
         period = "am" if hours_24 < 12 else "pm"
@@ -1257,25 +1282,46 @@ class World(Model):
         # Every deposit tile is an independent station, so a boat only needs
         # to be next to any deposit zone to unload.
         if "deposit" in zones and boat.fish > 0:
+            if boat.unload_duration_minutes is None:
+                minimum, maximum = (
+                    DEFAULT_FISH_UNLOAD_DURATION_MINUTES_BY_SIZE[
+                        boat.size_key
+                    ]
+                )
+                boat.unload_duration_minutes = self.random.uniform(
+                    minimum, maximum
+                )
+                boat.unload_initial_fish = boat.fish
+
             if self.random.random() < efficiency:
+                duration_steps = (
+                    boat.unload_duration_minutes
+                    * self.STEPS_PER_HOUR
+                    / 60
+                    * DEFAULT_FISH_UNLOAD_FACTOR
+                    / self.fish_unload_factor
+                )
+                progress_per_step = (
+                    boat.unload_initial_fish / duration_steps
+                )
+                # Agitation affects missed service attempts, not the expected
+                # duration selected for this boat.
+                boat.unload_progress_kg += progress_per_step / efficiency
                 unloaded = min(
                     boat.fish,
-                    max(1, math.ceil(boat.capacity * self.fish_unload_factor)),
+                    math.floor(boat.unload_progress_kg + 1e-9),
                 )
-                boat.fish -= unloaded
-                self.total_fish_deposited += unloaded
-                revenue = unloaded * self.fish_price
-                self.total_reimbursed_price += revenue
-                self.score += revenue
-                station = self._nearest_station_record(boat, "deposit")
-                if station is not None:
-                    station.units += unloaded
-                    station.revenue += revenue
-                    station.service_events += 1
-                    station.boat_names.add(boat.name)
-                serviced = True
+                if unloaded:
+                    boat.unload_progress_kg -= unloaded
+                    boat.fish -= unloaded
+                    self.total_fish_deposited += unloaded
+                    revenue = unloaded * self.fish_price
+                    self.total_reimbursed_price += revenue
+                    self.score += revenue
+                    serviced = True
 
         if boat.fish <= 0:
+            boat.unload_progress_kg = 0.0
             self._release_deposit_target(boat)
 
         # Only boats whose current objective is refuelling stop for fuel;

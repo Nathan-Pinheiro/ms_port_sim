@@ -13,13 +13,11 @@ from mesa.visualization.solara_viz import ModelController, ShowSteps
 from mesa.visualization.utils import update_counter
 
 from model import map_io
-from model.arrival_profiles import (
-    DEFAULT_PORT_TYPE,
-    PORT_TYPE_LABELS,
-)
+from model.arrival_profiles import format_arrival_summary
 from model.model import World
 from model.scenario import (
     DEFAULT_FISH_UNLOAD_FACTOR,
+    DEFAULT_FISH_UNLOAD_DURATION_MINUTES_BY_SIZE,
     DEFAULT_FUEL_REFILL_FACTOR,
     Scenario,
 )
@@ -201,7 +199,7 @@ def _revenue_time_ticks(
     start_hour: int,
     duration_hours: int,
 ) -> tuple[list[int], list[str]]:
-    offsets = list(range(0, duration_hours + 1, 2))
+    offsets = list(range(0, duration_hours + 1, 4))
     if offsets[-1] != duration_hours:
         offsets.append(duration_hours)
     labels = [f"{(start_hour + offset) % 24:02d}:00" for offset in offsets]
@@ -446,14 +444,12 @@ def build_model(scenario: Scenario) -> World:
 def make_scenario(
     map_name: str,
     config_name: str,
-    port_type: str = DEFAULT_PORT_TYPE,
     fish_unload_factor: float = DEFAULT_FISH_UNLOAD_FACTOR,
     fuel_refill_factor: float = DEFAULT_FUEL_REFILL_FACTOR,
 ) -> Scenario:
     return Scenario(
         map_name=map_name,
         port_config_name=config_name,
-        port_type=port_type,
         fish_amount=50,
         fish_standard_deviation=5.0,
         fish_price=5.0,
@@ -485,7 +481,6 @@ def Page():
     maps = map_io.list_maps()
     selected_map = solara.use_reactive(model.value.map_name)
     selected_config = solara.use_reactive(model.value.port_config_name)
-    selected_port_type = solara.use_reactive(model.value.port_type)
     configs = map_io.list_port_configs(selected_map.value)
     port_message = solara.use_reactive("")
     selected_station = solara.use_reactive(None)
@@ -503,14 +498,6 @@ def Page():
         fuel_refill_factor.set(value)
         model.value.fuel_refill_factor = value
 
-    def on_port_type_change(label: str) -> None:
-        selected_port_type.set(
-            next(
-                key for key, value in PORT_TYPE_LABELS.items()
-                if value == label
-            )
-        )
-
     def load_selected() -> None:
         if not selected_map.value or not selected_config.value:
             port_message.set("Choose a map and a port configuration first.")
@@ -518,7 +505,6 @@ def Page():
         scenario = make_scenario(
             selected_map.value,
             selected_config.value,
-            port_type=selected_port_type.value,
             fish_unload_factor=fish_unload_factor.value,
             fuel_refill_factor=fuel_refill_factor.value,
         )
@@ -544,7 +530,16 @@ def Page():
     ):
         with solara.Card("Service speeds"):
             solara.Markdown(
-                "Fraction of a boat's capacity handled per service step."
+                "Default unloading times by size: "
+                f"small {DEFAULT_FISH_UNLOAD_DURATION_MINUTES_BY_SIZE[1][0]}-"
+                f"{DEFAULT_FISH_UNLOAD_DURATION_MINUTES_BY_SIZE[1][1]} min, "
+                f"medium {DEFAULT_FISH_UNLOAD_DURATION_MINUTES_BY_SIZE[2][0]}-"
+                f"{DEFAULT_FISH_UNLOAD_DURATION_MINUTES_BY_SIZE[2][1]} min, "
+                f"large "
+                f"{DEFAULT_FISH_UNLOAD_DURATION_MINUTES_BY_SIZE[3][0] // 60}-"
+                f"{DEFAULT_FISH_UNLOAD_DURATION_MINUTES_BY_SIZE[3][1] // 60} h. "
+                "The unload-speed slider scales these targets; 0.04 is the "
+                "baseline."
             )
             solara.SliderFloat(
                 label="Unload speed",
@@ -579,17 +574,12 @@ def Page():
                 ),
                 on_value=selected_config.set,
             )
-            solara.Select(
-                label="Port type",
-                values=list(PORT_TYPE_LABELS.values()),
-                value=PORT_TYPE_LABELS[selected_port_type.value],
-                on_value=on_port_type_change,
-            )
             solara.Button("Load map / configuration", on_click=load_selected)
             solara.Markdown(
                 f"**Loaded:** {model.value.map_name} / "
                 f"{model.value.port_config_name} — "
-                f"{PORT_TYPE_LABELS[model.value.port_type]}"
+                f"{model.value.port_type_label}\n\n"
+                f"_{format_arrival_summary(model.value.daily_arrival_ranges)}_"
             )
             if port_message.value:
                 solara.Markdown(f"_{port_message.value}_")
