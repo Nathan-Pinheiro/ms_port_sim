@@ -3,17 +3,23 @@ from __future__ import annotations
 import base64
 import csv
 import io
+import time
+import traceback
 
+import numpy as np
 import solara
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from mesa.visualization.components import PropertyLayerStyle
 from mesa.visualization.mpl_space_drawing import draw_property_layers
-from mesa.visualization.solara_viz import ModelController, ShowSteps
-from mesa.visualization.utils import update_counter
+from mesa.visualization.utils import force_update, update_counter
 
 from model import map_io
-from model.arrival_profiles import format_arrival_summary
+from model.arrival_profiles import (
+    MAP_PROFILE_PORT_TYPE,
+    PORT_TYPE_LABELS,
+    format_arrival_summary,
+)
 from model.model import World
 from model.scenario import (
     DEFAULT_FISH_UNLOAD_FACTOR,
@@ -22,7 +28,11 @@ from model.scenario import (
     Scenario,
 )
 from model.visualization.boat_portrayal import draw_boats
-from reporting import build_station_figure, create_simulation_report
+from reporting import (
+    build_arrivals_figure,
+    build_station_timeline_figure,
+    create_simulation_report,
+)
 
 water_color = "#1f77b4"
 earth_color = "#8fbc8f"
@@ -59,9 +69,6 @@ colors += [water_color] * 9
 colors.append(blend_colors(water_color, fuel_color, 0.45))
 colors += [water_color] * 6
 
-agitation_colors = ["#1f77b4", "#0B66AC"]
-
-
 def propertylayer_portrayal(layer):
     if layer.name == "terrain":
         return PropertyLayerStyle(
@@ -71,16 +78,33 @@ def propertylayer_portrayal(layer):
             vmax=24,
             colorbar=False,
         )
-    if layer.name == "agitation":
-        # vmin > 0 keeps NaN cells (land and stations) transparent.
-        return PropertyLayerStyle(
-            colormap=agitation_colors,
-            alpha=0.85,
-            vmin=0.001,
-            vmax=1.0,
-            colorbar=False,
-        )
     return None
+
+
+_MAP_RENDER_MAX_PX = 700
+
+
+def _render_terrain(space) -> tuple[np.ndarray, tuple[float, float]]:
+    """Rasterise the static terrain once per model.
+
+    Property layers do not change during a simulation, so caching their pixels
+    reduces the per-step map redraw to a cheap boats-over-background blit.
+    """
+    scale = _MAP_RENDER_MAX_PX / max(space.width, space.height, 1)
+    fig = Figure(
+        figsize=(space.width * scale / 100, space.height * scale / 100),
+        dpi=100,
+    )
+    ax = fig.add_axes([0, 0, 1, 1])
+    draw_property_layers(space, propertylayer_portrayal, ax=ax)
+    ax.set_xlim(-0.5, space.width - 0.5)
+    ax.set_ylim(-0.5, space.height - 0.5)
+    ax.set_aspect("equal")
+    ax.set_axis_off()
+    FigureCanvasAgg(fig)
+    fig.canvas.draw()
+    pixels = np.array(fig.canvas.buffer_rgba(), copy=True)
+    return pixels, tuple(fig.get_size_inches())
 
 
 @solara.component
@@ -89,16 +113,19 @@ def space_component(model, selected_station=None, on_select_station=None):
     update_counter.get()
 
     space = model.grid
-    # The Figure and its axes fill the whole canvas, so the PNG maps 1:1 onto
-    # the grid. The HTML overlay below can then position station buttons by
-    # simple percentages.
-    fig = Figure(
-        figsize=(space.width * 0.12, space.height * 0.12),
-        dpi=100,
+    # Terrain pixels are cached per model and reused as the figure background;
+    # only the boats are redrawn on each simulation step.
+    background, figure_size = solara.use_memo(
+        lambda: _render_terrain(space),
+        [model],
     )
-    ax = fig.add_axes([0, 0, 1, 1])
 
-    draw_property_layers(space, propertylayer_portrayal, ax=ax)
+    fig = Figure(figsize=figure_size, dpi=100)
+    # Negative zorder: figure images are painted after axes by default, which
+    # would hide the boats.
+    fig.figimage(background, xo=0, yo=0, origin="upper", zorder=-10)
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.set_facecolor("none")
     ax.set_xlim(-0.5, space.width - 0.5)
     ax.set_ylim(-0.5, space.height - 0.5)
     ax.set_aspect("equal")
@@ -131,12 +158,36 @@ def space_component(model, selected_station=None, on_select_station=None):
             style="width:100%;line-height:0",
             unsafe_innerHTML=(
                 "<img src='data:image/png;base64,"
-                f"{encoded}' alt='Carte du port' "
+                f"{encoded}' alt='Port map' "
                 "style='width:100%;height:auto;display:block;' />"
             ),
         )
         if on_select_station is None:
             return
+        # Clicking anywhere on the map that is not a station tile clears the
+        # filter and shows all stations again.
+        solara.Button(
+            "",
+            on_click=lambda: on_select_station(None),
+            title="Show all stations",
+            ripple=False,
+            style={
+                "position": "absolute",
+                "left": "0",
+                "top": "0",
+                "width": "100%",
+                "height": "100%",
+                "minWidth": "0",
+                "minHeight": "0",
+                "padding": "0",
+                "margin": "0",
+                "borderRadius": "0",
+                "backgroundColor": "transparent",
+                "border": "none",
+                "boxShadow": "none",
+                "zIndex": "0",
+            },
+        )
         for record in model.station_stats:
             key = (record.kind, record.row, record.column)
             selected = selected_station == key
@@ -149,8 +200,14 @@ def space_component(model, selected_station=None, on_select_station=None):
                 on_select_station(None if selected else key)
 
             solara.Button(
-                record.station_id,
+                "",
                 on_click=select_station,
+                title=(
+                    "Fish deposit tile"
+                    if record.kind == "deposit"
+                    else "Fuel station tile"
+                ),
+                ripple=False,
                 style={
                     "position": "absolute",
                     "left": f"{left * 100:.4f}%",
@@ -158,33 +215,18 @@ def space_component(model, selected_station=None, on_select_station=None):
                     "width": f"{width * 100:.4f}%",
                     "height": f"{height * 100:.4f}%",
                     "minWidth": "0",
+                    "minHeight": "0",
                     "padding": "0",
                     "margin": "0",
-                    "borderRadius": "3px",
-                    "backgroundColor": (
-                        deposit_color
-                        if record.kind == "deposit"
-                        else fuel_color
+                    "borderRadius": "0",
+                    "backgroundColor": "transparent",
+                    "border": "none",
+                    "outline": (
+                        "2px solid #e07b00" if selected else "none"
                     ),
-                    "border": (
-                        "2px solid #e07b00"
-                        if selected
-                        else "1px solid rgba(23, 74, 110, 0.45)"
-                    ),
-                    "color": (
-                        "#12324a"
-                        if record.kind == "deposit"
-                        else "#ffffff"
-                    ),
-                    "fontSize": "clamp(7px, 0.9vw, 12px)",
-                    "fontWeight": "700",
-                    "lineHeight": "1",
-                    "letterSpacing": "0",
-                    "textTransform": "none",
-                    "boxShadow": "0 0 0 2px rgba(224, 123, 0, 0.35)"
-                    if selected
-                    else "none",
-                    "zIndex": "6",
+                    "outlineOffset": "-2px",
+                    "boxShadow": "none",
+                    "zIndex": "1",
                 },
             )
 
@@ -195,56 +237,17 @@ def time_component(model):
     solara.Markdown(f"**Simulated time:** {model.simulation_time}")
 
 
-def _revenue_time_ticks(
-    start_hour: int,
-    duration_hours: int,
-) -> tuple[list[int], list[str]]:
-    offsets = list(range(0, duration_hours + 1, 4))
-    if offsets[-1] != duration_hours:
-        offsets.append(duration_hours)
-    labels = [f"{(start_hour + offset) % 24:02d}:00" for offset in offsets]
-    return offsets, labels
-
-
-@solara.component
-def revenue_curve_component(model):
-    """Line chart of the money earned during each 30-minute interval."""
-    update_counter.get()
-
-    values = model.revenue_per_interval
-    fig = Figure(figsize=(3.6, 2.6))
-    ax = fig.add_subplot()
-
-    if values:
-        interval_hours = model.REVENUE_INTERVAL_MINUTES / 60
-        xs = [
-            interval_hours * index
-            for index in range(1, len(values) + 1)
-        ]
-        ax.plot(xs, values, marker="o", color="#1f77b4", linewidth=1.5)
-        ticks, labels = _revenue_time_ticks(
-            model.SIMULATION_START_HOUR,
-            model.SIMULATION_HOURS,
-        )
-        ax.set_xlim(0, model.SIMULATION_HOURS)
-        ax.set_xticks(ticks)
-        ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=7)
-        ax.set_ylabel("Revenue (€)")
-        ax.grid(True, alpha=0.3)
-    else:
-        ax.text(
-            0.5,
-            0.5,
-            "Waiting for the first\n30-minute interval",
-            ha="center",
-            va="center",
-            transform=ax.transAxes,
-            fontsize=9,
-        )
-        ax.set_xticks([])
-        ax.set_yticks([])
-
-    solara.FigureMatplotlib(fig, format="png", bbox_inches="tight")
+def _figure_png(fig) -> str:
+    """Serialise a Matplotlib figure to a base64 PNG."""
+    FigureCanvasAgg(fig)
+    buffer = io.BytesIO()
+    fig.savefig(
+        buffer,
+        format="png",
+        bbox_inches=None,
+        facecolor="white",
+    )
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
 def _format_days(days: float | None) -> str:
@@ -268,7 +271,7 @@ def estimates_component(model):
             return f"{percent:.3f}% of the port cost"
         return f"{percent:,.2f}% of the port cost"
 
-    with solara.Card("Estimations"):
+    with solara.Column():
         solara.Markdown(
             "**Estimated revenues:**\n\n"
             f"- {model.revenue_per_hour:,.2f} €/h "
@@ -330,15 +333,23 @@ def prices_component(model):
 
 @solara.component
 def station_panel_component(model, selection):
-    """Real-time internal data of the station selected on the map."""
+    """Totals for all stations together, or for the selected one."""
     update_counter.get()
-    with solara.Card("Asset"):
-        if selection is None:
-            solara.Markdown(
-                "Click a **D…** (deposit) or **F…** (fuel) station on the map "
-                "to display its internal data in real time."
+    selection_key = tuple(selection) if selection is not None else None
+    encoded = solara.use_memo(
+        lambda: _figure_png(
+            build_station_timeline_figure(
+                model,
+                selected=selection_key,
+                figsize=(3.6, 2.2),
             )
-            return
+        ),
+        [model, selection_key, len(model.revenue_per_interval)],
+    )
+
+    if selection is None:
+        solara.Markdown(f"**Total : {model.total_revenue:,.2f} €**")
+    else:
         kind, row, column = selection
         record = model.station_record(kind, row, column)
         if record is None:
@@ -346,34 +357,54 @@ def station_panel_component(model, selection):
                 "This station does not exist in the current simulation."
             )
             return
-        kind_label = (
-            "Fish deposit"
-            if kind == "deposit"
-            else "Fuel station"
-        )
         unit_label = (
-            "Fish deposited"
-            if kind == "deposit"
-            else "Fuel dispensed"
+            "Fish deposited" if kind == "deposit" else "Fuel dispensed"
+        )
+        boats_label = (
+            "Boats unloaded" if kind == "deposit" else "Boats refuelled"
         )
         solara.Markdown(
-            f"**{record.station_id} — {kind_label}**\n\n"
-            f"- Tile: {record.tile_label}\n"
-            f"- {unit_label}: {record.units:.2f} units\n"
-            f"- Revenue: {record.revenue:,.2f} €\n"
-            f"- Boats served: {record.boat_count}\n"
-            f"- Service events: {record.service_events}"
+            "| | |\n"
+            "|---|---:|\n"
+            f"| {unit_label} | {record.units:.2f} units |\n"
+            f"| Revenue | {record.revenue:,.2f} € |\n"
+            f"| {boats_label} | {record.boat_count} |"
         )
-        solara.FigureMatplotlib(
-            build_station_figure(
-                model,
-                kind,
-                selected=(kind, row, column),
-                figsize=(3.2, 2.2),
-            ),
-            format="png",
-            bbox_inches="tight",
-        )
+
+    solara.HTML(
+        tag="div",
+        style="max-width:360px;line-height:0",
+        unsafe_innerHTML=(
+            "<img src='data:image/png;base64,"
+            f"{encoded}' alt='Revenue per 30 min' "
+            "style='width:100%;height:auto;display:block;' />"
+        ),
+    )
+
+
+@solara.component
+def arrivals_component(model):
+    """Actual boat arrivals per 30 min, stacked by boat size."""
+    update_counter.get()
+    encoded = solara.use_memo(
+        lambda: _figure_png(
+            build_arrivals_figure(model, figsize=(3.6, 2.2))
+        ),
+        [
+            model,
+            model.boats_spawned,
+            model.steps // model.STEPS_PER_REVENUE_INTERVAL,
+        ],
+    )
+    solara.HTML(
+        tag="div",
+        style="max-width:360px;line-height:0",
+        unsafe_innerHTML=(
+            "<img src='data:image/png;base64,"
+            f"{encoded}' alt='Actual arrivals per 30 min' "
+            "style='width:100%;height:auto;display:block;' />"
+        ),
+    )
 
 
 @solara.component
@@ -444,18 +475,28 @@ def build_model(scenario: Scenario) -> World:
 def make_scenario(
     map_name: str,
     config_name: str,
+    port_type: str | None = None,
     fish_unload_factor: float = DEFAULT_FISH_UNLOAD_FACTOR,
     fuel_refill_factor: float = DEFAULT_FUEL_REFILL_FACTOR,
+    fish_price: float = 5.0,
+    fuel_price: float = 1.5,
+    fuel_station_construction_cost: int = 10_000_000,
+    deposit_station_construction_cost: int = 20_000_000,
+    artificial_land_construction_cost: int = 1_000_000,
 ) -> Scenario:
     return Scenario(
         map_name=map_name,
         port_config_name=config_name,
+        port_type=port_type,
         fish_amount=50,
         fish_standard_deviation=5.0,
-        fish_price=5.0,
-        fuel_price=1.5,
+        fish_price=fish_price,
+        fuel_price=fuel_price,
         fish_unload_factor=fish_unload_factor,
         fuel_refill_factor=fuel_refill_factor,
+        fuel_station_construction_cost=fuel_station_construction_cost,
+        deposit_station_construction_cost=deposit_station_construction_cost,
+        artificial_land_construction_cost=artificial_land_construction_cost,
         seed=42,
     )
 
@@ -468,22 +509,138 @@ initial_scenario = make_scenario(_initial_map, _initial_config)
 initial_model = build_model(initial_scenario)
 
 
+# Worker threads advance the model at the chosen play interval, but the UI is
+# refreshed at most a few times per second. Publishing every step from another
+# thread can otherwise keep Solara's render pass dirty forever whenever a
+# render takes longer than the play interval.
+_UI_UPDATE_INTERVAL_SECONDS = 0.25
+
+
+@solara.component
+def model_controller_component(
+    model,
+    *,
+    model_parameters,
+    play_interval,
+    render_interval,
+):
+    """Reset, play/pause and single-step controls for the model."""
+    playing = solara.use_reactive(False)
+    running = solara.use_reactive(True)
+    error_message = solara.use_reactive(None)
+    throttle = solara.use_memo(lambda: {"last_update": 0.0}, [])
+
+    def publish_update() -> None:
+        now = time.perf_counter()
+        if now - throttle["last_update"] >= _UI_UPDATE_INTERVAL_SECONDS:
+            throttle["last_update"] = now
+            force_update()
+
+    def step_loop() -> None:
+        try:
+            while playing.value and running.value:
+                time.sleep(max(play_interval.value, 1) / 1000)
+                if not playing.value:
+                    break
+                for _ in range(max(1, render_interval.value)):
+                    model.value.step()
+                    if not model.value.running:
+                        running.set(False)
+                        playing.set(False)
+                        break
+                    if not playing.value:
+                        break
+                publish_update()
+        except Exception as exc:
+            error_message.set(f"error in step: {exc}")
+            traceback.print_exc()
+        finally:
+            force_update()
+
+    solara.lab.use_task(
+        step_loop,
+        dependencies=[playing.value, running.value],
+        prefer_threaded=True,
+    )
+
+    def do_step() -> None:
+        if playing.value or not running.value:
+            return
+        for _ in range(max(1, render_interval.value)):
+            model.value.step()
+        if not model.value.running:
+            running.set(False)
+        force_update()
+
+    def do_reset() -> None:
+        error_message.set(None)
+        playing.set(False)
+        running.set(True)
+        model.value = model.value.__class__(**model_parameters.value)
+        force_update()
+
+    def do_play_pause() -> None:
+        playing.set(not playing.value)
+
+    with solara.Row(justify="space-between"):
+        solara.Button(label="Reset", color="primary", on_click=do_reset)
+        solara.Button(
+            label="▶" if not playing.value else "❚❚",
+            color="primary",
+            on_click=do_play_pause,
+            disabled=not running.value,
+        )
+        solara.Button(
+            label="Step",
+            color="primary",
+            on_click=do_step,
+            disabled=playing.value or not running.value,
+        )
+
+    if error_message.value:
+        solara.Error(label=error_message.value)
+
+
+@solara.component
+def Section(title: str, children: list):
+    """Collapsible top-level chapter with a card body."""
+    with solara.Details(summary=title, expand=True):
+        solara.Column(children=children)
+
+
 @solara.component
 def Page():
     model = solara.use_reactive(initial_model)
     model_parameters = solara.use_reactive({"scenario": initial_scenario})
     play_interval = solara.use_reactive(100)
     render_interval = solara.use_reactive(1)
-    use_threads = solara.use_reactive(False)
     fish_unload_factor = solara.use_reactive(initial_model.fish_unload_factor)
     fuel_refill_factor = solara.use_reactive(initial_model.fuel_refill_factor)
+    fish_price = solara.use_reactive(initial_model.fish_price)
+    fuel_price = solara.use_reactive(initial_model.fuel_price)
+    fuel_station_cost = solara.use_reactive(
+        initial_model.fuel_station_construction_cost
+    )
+    deposit_station_cost = solara.use_reactive(
+        initial_model.deposit_station_construction_cost
+    )
+    artificial_land_cost = solara.use_reactive(
+        initial_model.artificial_land_construction_cost
+    )
+    # Subscribe the page so the input lock follows the simulation; the map and
+    # charts memoise their expensive renders, so this stays cheap.
+    update_counter.get()
+    locked = model.value.steps > 0
 
     maps = map_io.list_maps()
     selected_map = solara.use_reactive(model.value.map_name)
     selected_config = solara.use_reactive(model.value.port_config_name)
+    selected_port_type = solara.use_reactive(model.value.port_type)
     configs = map_io.list_port_configs(selected_map.value)
     port_message = solara.use_reactive("")
     selected_station = solara.use_reactive(None)
+    port_type_labels = dict(PORT_TYPE_LABELS)
+    port_type_labels[MAP_PROFILE_PORT_TYPE] = "Profile defined by map"
 
     def on_map_change(name: str) -> None:
         selected_map.set(name)
@@ -498,6 +655,51 @@ def Page():
         fuel_refill_factor.set(value)
         model.value.fuel_refill_factor = value
 
+    def set_price(reactive, attribute: str, value, cast=float) -> None:
+        if value is None:
+            return
+        converted = cast(value)
+        reactive.set(converted)
+        setattr(model.value, attribute, converted)
+
+    def set_fish_price(value: float) -> None:
+        set_price(fish_price, "fish_price", value)
+
+    def set_fuel_price(value: float) -> None:
+        set_price(fuel_price, "fuel_price", value)
+
+    def set_fuel_station_cost(value: int) -> None:
+        set_price(
+            fuel_station_cost,
+            "fuel_station_construction_cost",
+            value,
+            int,
+        )
+
+    def set_deposit_station_cost(value: int) -> None:
+        set_price(
+            deposit_station_cost,
+            "deposit_station_construction_cost",
+            value,
+            int,
+        )
+
+    def set_artificial_land_cost(value: int) -> None:
+        set_price(
+            artificial_land_cost,
+            "artificial_land_construction_cost",
+            value,
+            int,
+        )
+
+    def on_port_type_change(label: str) -> None:
+        selected_port_type.set(
+            next(
+                key for key, value in port_type_labels.items()
+                if value == label
+            )
+        )
+
     def load_selected() -> None:
         if not selected_map.value or not selected_config.value:
             port_message.set("Choose a map and a port configuration first.")
@@ -505,8 +707,14 @@ def Page():
         scenario = make_scenario(
             selected_map.value,
             selected_config.value,
+            port_type=selected_port_type.value,
             fish_unload_factor=fish_unload_factor.value,
             fuel_refill_factor=fuel_refill_factor.value,
+            fish_price=fish_price.value,
+            fuel_price=fuel_price.value,
+            fuel_station_construction_cost=fuel_station_cost.value,
+            deposit_station_construction_cost=deposit_station_cost.value,
+            artificial_land_construction_cost=artificial_land_cost.value,
         )
         try:
             new_model = build_model(scenario)
@@ -516,74 +724,17 @@ def Page():
         model_parameters.set({"scenario": scenario})
         model.set(new_model)
         selected_station.set(None)
-        port_message.set(
-            f"Loaded {selected_map.value} / {selected_config.value}"
-        )
+        port_message.set("")
 
     with solara.AppBar():
         solara.AppBarTitle("Port Simulation")
         solara.lab.ThemeToggle()
 
-    # Everything except the map lives in the left sidebar.
+    # Controls stay accessible; inputs lock once the first step has run.
     with solara.Sidebar(), solara.Column(
-        style={"width": "310px", "overflowX": "auto"}
+        style={"width": "330px", "overflowX": "auto"}
     ):
-        with solara.Card("Service speeds"):
-            solara.Markdown(
-                "Default unloading times by size: "
-                f"small {DEFAULT_FISH_UNLOAD_DURATION_MINUTES_BY_SIZE[1][0]}-"
-                f"{DEFAULT_FISH_UNLOAD_DURATION_MINUTES_BY_SIZE[1][1]} min, "
-                f"medium {DEFAULT_FISH_UNLOAD_DURATION_MINUTES_BY_SIZE[2][0]}-"
-                f"{DEFAULT_FISH_UNLOAD_DURATION_MINUTES_BY_SIZE[2][1]} min, "
-                f"large "
-                f"{DEFAULT_FISH_UNLOAD_DURATION_MINUTES_BY_SIZE[3][0] // 60}-"
-                f"{DEFAULT_FISH_UNLOAD_DURATION_MINUTES_BY_SIZE[3][1] // 60} h. "
-                "The unload-speed slider scales these targets; 0.04 is the "
-                "baseline."
-            )
-            solara.SliderFloat(
-                label="Unload speed",
-                value=fish_unload_factor.value,
-                on_value=set_fish_unload_factor,
-                min=0.01,
-                max=1.0,
-                step=0.01,
-            )
-            solara.SliderFloat(
-                label="Refill speed",
-                value=fuel_refill_factor.value,
-                on_value=set_fuel_refill_factor,
-                min=0.01,
-                max=1.0,
-                step=0.01,
-            )
-        with solara.Card("Port"):
-            solara.Select(
-                label="Area map",
-                values=maps,
-                value=selected_map.value,
-                on_value=on_map_change,
-            )
-            solara.Select(
-                label="Port configuration",
-                values=configs,
-                value=(
-                    selected_config.value
-                    if selected_config.value in configs
-                    else None
-                ),
-                on_value=selected_config.set,
-            )
-            solara.Button("Load map / configuration", on_click=load_selected)
-            solara.Markdown(
-                f"**Loaded:** {model.value.map_name} / "
-                f"{model.value.port_config_name} — "
-                f"{model.value.port_type_label}\n\n"
-                f"_{format_arrival_summary(model.value.daily_arrival_ranges)}_"
-            )
-            if port_message.value:
-                solara.Markdown(f"_{port_message.value}_")
-        with solara.Card("Controls"):
+        with Section("Controls"):
             solara.SliderInt(
                 label="Play Interval (ms)",
                 value=play_interval,
@@ -592,35 +743,127 @@ def Page():
                 max=500,
                 step=10,
             )
-            solara.SliderInt(
-                label="Render Interval (steps)",
-                value=render_interval,
-                on_value=render_interval.set,
-                min=1,
-                max=100,
-                step=2,
-            )
-            solara.Checkbox(
-                label="Use Threads",
-                value=use_threads,
-                on_value=use_threads.set,
-            )
-            ModelController(
+            model_controller_component(
                 model,
                 model_parameters=model_parameters,
                 play_interval=play_interval,
                 render_interval=render_interval,
-                use_threads=use_threads,
             )
-        estimates_component(model.value)
-        prices_component(model.value)
+
+        with Section("Inputs"):
+            with solara.Column(
+                style={
+                    "opacity": "0.55" if locked else "1",
+                    "transition": "opacity 0.2s ease",
+                }
+            ):
+                with solara.Column(style={"margin-bottom": "10px"}):
+                    with solara.Details(summary="Port", expand=True):
+                        solara.Select(
+                            label="Area map",
+                            values=maps,
+                            value=selected_map.value,
+                            on_value=on_map_change,
+                            disabled=locked,
+                        )
+                        solara.Select(
+                            label="Port configuration",
+                            values=configs,
+                            value=(
+                                selected_config.value
+                                if selected_config.value in configs
+                                else None
+                            ),
+                            on_value=selected_config.set,
+                            disabled=locked,
+                        )
+                        solara.Select(
+                            label="Port type",
+                            values=list(port_type_labels.values()),
+                            value=port_type_labels.get(
+                                selected_port_type.value,
+                                port_type_labels[MAP_PROFILE_PORT_TYPE],
+                            ),
+                            on_value=on_port_type_change,
+                            disabled=locked,
+                        )
+                        solara.Button(
+                            "Load map / configuration",
+                            on_click=load_selected,
+                            disabled=locked,
+                        )
+                        if port_message.value:
+                            solara.Markdown(f"_{port_message.value}_")
+
+                with solara.Column(style={"margin-bottom": "10px"}):
+                    with solara.Details(summary="Price", expand=True):
+                        solara.InputFloat(
+                            label="Fish price",
+                            value=fish_price.value,
+                            on_value=set_fish_price,
+                            suffix=" €/unit",
+                            disabled=locked,
+                        )
+                        solara.InputFloat(
+                            label="Fuel price",
+                            value=fuel_price.value,
+                            on_value=set_fuel_price,
+                            suffix=" €/unit",
+                            disabled=locked,
+                        )
+                        solara.InputInt(
+                            label="Fuel station cost",
+                            value=fuel_station_cost.value,
+                            on_value=set_fuel_station_cost,
+                            suffix=" €",
+                            disabled=locked,
+                        )
+                        solara.InputInt(
+                            label="Deposit station cost",
+                            value=deposit_station_cost.value,
+                            on_value=set_deposit_station_cost,
+                            suffix=" €",
+                            disabled=locked,
+                        )
+                        solara.InputInt(
+                            label="Artificial land cost",
+                            value=artificial_land_cost.value,
+                            on_value=set_artificial_land_cost,
+                            suffix=" €",
+                            disabled=locked,
+                        )
+
+                with solara.Details(summary="Speed", expand=True):
+                    solara.Markdown(
+                        "Fraction of a boat's capacity handled per service step."
+                    )
+                    solara.SliderFloat(
+                        label="Fish unload speed",
+                        value=fish_unload_factor.value,
+                        on_value=set_fish_unload_factor,
+                        min=0.01,
+                        max=1.0,
+                        step=0.01,
+                        disabled=locked,
+                    )
+                    solara.SliderFloat(
+                        label="Fuel refill speed",
+                        value=fuel_refill_factor.value,
+                        on_value=set_fuel_refill_factor,
+                        min=0.01,
+                        max=1.0,
+                        step=0.01,
+                        disabled=locked,
+                    )
+
+        with Section("Outputs"):
+            with solara.Details(summary="Estimations", expand=True):
+                estimates_component(model.value)
+
         completion_report_component(
             model.value,
             model_parameters.value["scenario"],
         )
-        # Information stays at the bottom of the sidebar.
-        with solara.Card("Information"):
-            ShowSteps(model.value)
 
     # Map area: map on the left, time and revenue curve on the right.
     with solara.Row(
@@ -636,6 +879,23 @@ def Page():
                 selected_station.value,
                 selected_station.set,
             )
+            solara.HTML(
+                tag="div",
+                style="font-size:12px;color:#444;margin-top:6px",
+                unsafe_innerHTML=(
+                    "<span style='display:inline-block;width:12px;"
+                    "height:12px;background:"
+                    f"{deposit_color};border:1px solid #888;"
+                    "margin-right:4px;vertical-align:middle'></span> deposit"
+                    "&nbsp;&nbsp;"
+                    "<span style='display:inline-block;width:12px;"
+                    "height:12px;background:"
+                    f"{fuel_color};border:1px solid #888;"
+                    "margin-right:4px;vertical-align:middle'></span> fuel"
+                    "&nbsp;&nbsp;"
+                    "<span style='color:#777'>click a tile to inspect it</span>"
+                ),
+            )
         with solara.Column(
             style={
                 "width": "300px",
@@ -644,9 +904,8 @@ def Page():
             }
         ):
             time_component(model.value)
+            arrivals_component(model.value)
             station_panel_component(model.value, selected_station.value)
-            solara.Markdown("#### Revenue per 30 min")
-            revenue_curve_component(model.value)
 
 
 page = Page

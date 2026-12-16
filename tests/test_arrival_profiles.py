@@ -6,7 +6,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from main import _revenue_time_ticks, build_model  # noqa: E402
+from main import build_model  # noqa: E402
+from reporting import revenue_time_ticks  # noqa: E402
 from model.arrival_profiles import (  # noqa: E402
     HOURLY_ARRIVAL_WEIGHTS,
     PORT_DAILY_ARRIVALS,
@@ -74,7 +75,6 @@ class ArrivalProfileTests(unittest.TestCase):
                 )
                 position = world.deposit_access_positions[0]
                 world.grid.place_agent(boat, position)
-                world.agitation[position[0]][position[1]] = 0.0
 
                 max_steps = maximum * world.STEPS_PER_HOUR // 60 + 2
                 for elapsed_steps in range(1, max_steps + 1):
@@ -292,7 +292,7 @@ class ArrivalProfileTests(unittest.TestCase):
         self.assertEqual(world.SIMULATION_HOURS, 24)
 
     def test_revenue_axis_uses_clock_times(self):
-        ticks, labels = _revenue_time_ticks(0, 24)
+        ticks, labels = revenue_time_ticks(0, 24)
 
         self.assertEqual(ticks, list(range(0, 25, 4)))
         self.assertEqual(
@@ -306,6 +306,30 @@ class ArrivalProfileTests(unittest.TestCase):
                 "20:00",
                 "00:00",
             ],
+        )
+
+    def test_deposit_stations_credit_their_statistics(self):
+        world = build_model(Scenario(seed=42))
+        for _ in range(2100):
+            world.step()
+
+        deposit_revenue = sum(
+            record.revenue
+            for record in world.station_records("deposit")
+        )
+        self.assertGreater(deposit_revenue, 0)
+        self.assertAlmostEqual(
+            deposit_revenue,
+            world.deposit_revenue,
+        )
+        station_intervals = sum(
+            sum(record.revenue_per_interval)
+            for record in world.station_stats
+        )
+        self.assertAlmostEqual(station_intervals, sum(world.revenue_per_interval))
+        self.assertAlmostEqual(
+            sum(world.revenue_per_interval),
+            world.total_revenue,
         )
 
 
