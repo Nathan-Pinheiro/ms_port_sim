@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
-from matplotlib.ticker import FuncFormatter
+from matplotlib.ticker import FuncFormatter, MaxNLocator
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.pagesizes import A4, landscape
@@ -32,7 +32,6 @@ from reportlab.platypus import (
 
 from model.arrival_profiles import (
     BOAT_SIZE_LABELS,
-    PORT_DAILY_ARRIVALS,
     PORT_TYPE_LABELS,
 )
 from model.model import StationStats, World
@@ -215,7 +214,7 @@ def _simulation_rows(
         "factor",
     )
     for size, label in BOAT_SIZE_LABELS.items():
-        minimum, maximum = PORT_DAILY_ARRIVALS[model.port_type][size]
+        minimum, maximum = model.daily_arrival_ranges[size]
         _append_row(
             rows,
             "Configuration",
@@ -698,7 +697,17 @@ def build_station_figure(
     def draw_series(ax, record: StationStats, color: str) -> None:
         values = series(record)
         ax.fill_between(xs, values, color=color, alpha=0.28)
-        ax.plot(xs, values, color=color, linewidth=1.4, marker="o", markersize=2.5)
+        ax.plot(xs, values, color=color, linewidth=1.4)
+        points = [(x, value) for x, value in zip(xs, values) if value > 0]
+        if points:
+            ax.plot(
+                [point[0] for point in points],
+                [point[1] for point in points],
+                color=color,
+                linestyle="none",
+                marker="o",
+                markersize=2.5,
+            )
         ax.set_xlim(0, model.SIMULATION_HOURS)
         ax.set_ylim(bottom=0)
         if max(values, default=0.0) <= 0:
@@ -770,6 +779,182 @@ def build_station_figure(
     )
     fig.suptitle(title, fontsize=10, color="#174a6e")
     fig.tight_layout(rect=(0, 0, 1, 0.94))
+    return fig
+
+
+def _station_series(
+    model: World,
+    record: StationStats,
+    count: int,
+) -> list[float]:
+    values = list(record.revenue_per_interval[:count])
+    return values + [0.0] * (count - len(values))
+
+
+def revenue_time_ticks(
+    start_hour: int,
+    duration_hours: int,
+    *,
+    step_hours: int = 4,
+) -> tuple[list[int], list[str]]:
+    """Return x offsets and clock labels for a simulation time axis."""
+    offsets = list(range(0, duration_hours + 1, step_hours))
+    if offsets[-1] != duration_hours:
+        offsets.append(duration_hours)
+    labels = [f"{(start_hour + offset) % 24:02d}:00" for offset in offsets]
+    return offsets, labels
+
+
+def _time_axis(ax, model: World, *, step_hours: int = 4) -> None:
+    offsets, labels = revenue_time_ticks(
+        model.SIMULATION_START_HOUR,
+        model.SIMULATION_HOURS,
+        step_hours=step_hours,
+    )
+    ax.set_xlim(0, model.SIMULATION_HOURS)
+    ax.set_xticks(offsets)
+    ax.set_xticklabels(
+        labels,
+        rotation=45,
+        ha="right",
+        fontsize=6,
+    )
+
+
+def build_station_timeline_figure(
+    model: World,
+    *,
+    selected: tuple[str, int, int] | None = None,
+    figsize: tuple[float, float] = (3.6, 2.2),
+) -> Figure:
+    """Revenue timeline for every station (total) or one selected station."""
+    interval_hours = model.REVENUE_INTERVAL_MINUTES / 60
+    count = len(model.revenue_per_interval)
+    if count == 0:
+        count = max(1, model.steps // model.STEPS_PER_REVENUE_INTERVAL)
+    xs = [interval_hours * index for index in range(1, count + 1)]
+
+    fig = Figure(figsize=figsize, dpi=120)
+    ax = fig.add_subplot(111)
+
+    if selected is None:
+        records = model.station_records()
+        values = [
+            sum(_station_series(model, record, count)[index] for record in records)
+            for index in range(count)
+        ]
+        color = "#2a9d8f"
+    else:
+        record = model.station_record(*selected)
+        if record is None:
+            ax.text(
+                0.5,
+                0.5,
+                "Station not found.",
+                ha="center",
+                va="center",
+                transform=ax.transAxes,
+                fontsize=9,
+            )
+            ax.set_axis_off()
+            fig.tight_layout()
+            return fig
+        values = _station_series(model, record, count)
+        color = "#e07b00"
+
+    ax.fill_between(xs, values, color=color, alpha=0.28)
+    ax.plot(xs, values, color=color, linewidth=1.4)
+    points = [(x, value) for x, value in zip(xs, values) if value > 0]
+    if points:
+        ax.plot(
+            [point[0] for point in points],
+            [point[1] for point in points],
+            color=color,
+            linestyle="none",
+            marker="o",
+            markersize=2.5,
+        )
+    ax.set_ylim(bottom=0)
+    if max(values, default=0.0) <= 0:
+        ax.set_ylim(0, 1)
+        ax.set_yticks([0])
+    ax.yaxis.set_major_formatter(FuncFormatter(_money_tick))
+    ax.grid(alpha=0.22)
+    _time_axis(ax, model)
+    ax.set_ylabel("Revenue (€)", fontsize=7)
+    ax.tick_params(axis="y", labelsize=6)
+    ax.set_title("Revenue per 30 min", fontsize=8, color="#174a6e")
+    for spine in ("top", "right"):
+        ax.spines[spine].set_visible(False)
+    fig.tight_layout()
+    return fig
+
+
+_ARRIVAL_COLORS = {1: "#4c9be8", 2: "#f4a261", 3: "#2a9d8f"}
+_ARRIVAL_LABELS = {1: "Small", 2: "Medium", 3: "Large"}
+
+
+def build_arrivals_figure(
+    model: World,
+    *,
+    figsize: tuple[float, float] = (3.6, 2.2),
+) -> Figure:
+    """Stacked bars of the boats that actually arrived in each 30 min."""
+    counts = model.actual_arrival_counts_per_interval()
+    interval_hours = model.REVENUE_INTERVAL_MINUTES / 60
+    count = len(counts[1]) if counts else 0
+    fig = Figure(figsize=figsize, dpi=120)
+    ax = fig.add_subplot(111)
+
+    total = sum(sum(values) for values in counts.values())
+    if count and total > 0:
+        xs = [(index + 0.5) * interval_hours for index in range(count)]
+        bottom = np.zeros(count)
+        for size in (1, 2, 3):
+            values = np.asarray(counts[size], dtype=float)
+            ax.bar(
+                xs,
+                values,
+                width=interval_hours * 0.82,
+                bottom=bottom,
+                color=_ARRIVAL_COLORS[size],
+                label=_ARRIVAL_LABELS[size],
+                edgecolor="white",
+                linewidth=0.3,
+            )
+            bottom += values
+        ax.legend(
+            fontsize=6,
+            loc="upper right",
+            frameon=False,
+            ncol=3,
+            handlelength=1.0,
+            columnspacing=0.8,
+        )
+    else:
+        ax.text(
+            0.5,
+            0.5,
+            "No arrivals yet",
+            ha="center",
+            va="center",
+            transform=ax.transAxes,
+            fontsize=9,
+            color="#666666",
+        )
+
+    ax.set_ylim(bottom=0)
+    if total <= 0:
+        ax.set_yticks([0])
+    ax.yaxis.set_major_locator(MaxNLocator(integer=True))
+    _time_axis(ax, model)
+    ax.set_ylabel("Boats", fontsize=7)
+    ax.tick_params(axis="y", labelsize=6)
+    ax.grid(axis="y", alpha=0.22)
+    ax.set_title("Actual arrivals per 30 min", fontsize=8, color="#174a6e")
+    for spine in ("top", "right"):
+        ax.spines[spine].set_visible(False)
+    fig.tight_layout()
     return fig
 
 

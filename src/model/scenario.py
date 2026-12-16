@@ -1,8 +1,12 @@
 from dataclasses import dataclass
-from model.arrival_profiles import DEFAULT_PORT_TYPE
 
 DEFAULT_FISH_UNLOAD_FACTOR = 0.04
 DEFAULT_FUEL_REFILL_FACTOR = 0.02
+DEFAULT_FISH_UNLOAD_DURATION_MINUTES_BY_SIZE = {
+    1: (15, 35),
+    2: (45, 120),
+    3: (300, 600),
+}
 
 
 @dataclass(frozen=True)
@@ -10,7 +14,9 @@ class Scenario:
     """Simulation parameters.
 
     By default the terrain is loaded from the named map and port configuration
-    in ``data/``. Tests can pass ``area_tiles`` and ``port_tiles`` directly.
+    in ``data/``. When ``port_type`` is ``None``, the arrival profile defined
+    for ``map_name`` is used automatically (falling back to the regional
+    preset). Tests can pass ``area_tiles`` and ``port_tiles`` directly.
     """
 
     map_name: str = "matosinhos"
@@ -19,7 +25,7 @@ class Scenario:
     port_tiles: tuple[tuple[int, ...], ...] | None = None
     scale: int = 3
     torus: bool = False
-    port_type: str = DEFAULT_PORT_TYPE
+    port_type: str | None = None
     fish_amount: int = 50
     fish_standard_deviation: float = 5.0
     fish_price: float = 5.0

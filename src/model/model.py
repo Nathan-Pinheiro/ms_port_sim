@@ -18,11 +18,15 @@ from model.entities.boat import (
     MOVE_BLOCKED,
     MOVE_MOVED,
 )
-from model.arrival_profiles import build_daily_arrival_schedule
+from model.arrival_profiles import (
+    build_daily_arrival_schedule,
+    resolve_arrival_profile,
+)
 from model.map_io import fuse_tiles, load_map, load_port_config
 from model.pathfinding import generate_flow_field
 from model.scenario import (
     DEFAULT_FISH_UNLOAD_FACTOR,
+    DEFAULT_FISH_UNLOAD_DURATION_MINUTES_BY_SIZE,
     DEFAULT_FUEL_REFILL_FACTOR,
     Scenario,
 )
@@ -80,8 +84,8 @@ class World(Model):
 
     NAVIGABLE = frozenset({WATER, ENTRY_EXIT, FUEL_ADJACENT, DEPOSIT_ADJACENT})
     STEPS_PER_HOUR = 300
-    SIMULATION_START_HOUR = 7
-    SIMULATION_END_HOUR = 21
+    SIMULATION_START_HOUR = 0
+    SIMULATION_END_HOUR = 24
     SIMULATION_HOURS = SIMULATION_END_HOUR - SIMULATION_START_HOUR
     MAX_STEPS = STEPS_PER_HOUR * SIMULATION_HOURS
     REVENUE_INTERVAL_MINUTES = 30
@@ -115,13 +119,37 @@ class World(Model):
         self.initial_fuel_max_ratio = scenario.initial_fuel_max_ratio
         self.fish_unload_factor = scenario.fish_unload_factor
         self.fuel_refill_factor = scenario.fuel_refill_factor
-        self.port_type = scenario.port_type
-        self._arrival_schedule = build_daily_arrival_schedule(
+        if scenario.area_tiles is not None and scenario.port_tiles is not None:
+            area_payload = None
+            area_tiles = scenario.area_tiles
+            port_tiles = scenario.port_tiles
+        else:
+            area_payload = load_map(scenario.map_name)
+            area_tiles = area_payload["tiles"]
+            port_tiles = load_port_config(
+                scenario.map_name, scenario.port_config_name
+            )["tiles"]
+
+        arrival_profile = resolve_arrival_profile(
             scenario.port_type,
+            map_payload=area_payload,
+        )
+        self.port_type = arrival_profile.port_type
+        self.port_type_label = arrival_profile.label
+        self.daily_arrival_ranges = arrival_profile.daily_arrivals
+        self.hourly_arrival_weights = arrival_profile.hourly_weights
+        self.minute_arrival_weights_by_size = (
+            arrival_profile.minute_weights_by_size
+        )
+        self._arrival_schedule = build_daily_arrival_schedule(
+            self.port_type,
             self.random,
             steps_per_hour=self.STEPS_PER_HOUR,
             simulation_start_hour=self.SIMULATION_START_HOUR,
             simulation_end_hour=self.SIMULATION_END_HOUR,
+            daily_arrivals=self.daily_arrival_ranges,
+            hourly_weights=self.hourly_arrival_weights,
+            minute_weights_by_size=self.minute_arrival_weights_by_size,
         )
         self.scheduled_arrivals_by_size = {
             size: sum(
@@ -149,14 +177,6 @@ class World(Model):
         self.map_name = scenario.map_name
         self.port_config_name = scenario.port_config_name
 
-        if scenario.area_tiles is not None and scenario.port_tiles is not None:
-            area_tiles = scenario.area_tiles
-            port_tiles = scenario.port_tiles
-        else:
-            area_tiles = load_map(scenario.map_name)["tiles"]
-            port_tiles = load_port_config(
-                scenario.map_name, scenario.port_config_name
-            )["tiles"]
         fused_tiles = fuse_tiles(area_tiles, port_tiles)
         # Keep the source layers so reports can draw the empty and built maps.
         self.area_tiles = area_tiles
@@ -192,6 +212,8 @@ class World(Model):
         self.total_fuel_paid = 0.0
         self.total_boats_serviced = 0
         self.boats_spawned = 0
+        # Actual spawned boats per 30-minute interval, keyed by boat size.
+        self.actual_arrivals_by_interval: list[dict[int, int]] = []
         self.revenue_per_interval: list[float] = []
         self.deposit_revenue_per_interval: list[float] = []
         self.fuel_revenue_per_interval: list[float] = []
@@ -255,21 +277,6 @@ class World(Model):
             for y in range(height)
             if terrain_layer.data[x][y] == self.FUEL_ADJACENT
         )
-
-        self.agitation = self.compute_agitation()
-        agitation_layer = PropertyLayer(
-            "agitation", width, height, default_value=0.0, dtype=float
-        )
-        self.grid.add_property_layer(agitation_layer)
-        for x in range(width):
-            for y in range(height):
-                # NaN keeps land and stations transparent instead of coloured.
-                value = (
-                    self.agitation[x][y]
-                    if terrain_layer.data[x][y] in self.NAVIGABLE
-                    else float("nan")
-                )
-                agitation_layer.set_cell((x, y), value)
 
         self._rebuild_flow_field("deposit", self.deposit_access_positions)
         self._rebuild_flow_field("fuel", self.fuel_access_positions)
@@ -452,130 +459,6 @@ class World(Model):
                     )
 
         return expanded_tiles
-
-    def compute_agitation(self) -> list[list[float]]:
-        """Return water roughness, from ``0.0`` calm to ``1.0`` rough.
-
-        For each water cell, follow the first step of the shortest path to
-        every open-water cell. In a sheltered basin all paths leave through the
-        same channel, so their directions barely differ and the water is calm.
-        In open water paths to opposite exits point in opposite directions and
-        the water is rough. The result is indexed as ``agitation[x][y]``.
-        """
-        width = self.grid.width
-        height = self.grid.height
-        terrain = self.grid.properties["terrain"].data
-
-        steps = [
-            (1, 0),
-            (1, 1),
-            (0, 1),
-            (-1, 1),
-            (-1, 0),
-            (-1, -1),
-            (0, -1),
-            (1, -1),
-        ]
-        angles = [math.atan2(dy, dx) for dx, dy in steps]
-        angle_diff = [
-            [
-                min(
-                    abs(angles[i] - angles[j]),
-                    2 * math.pi - abs(angles[i] - angles[j]),
-                )
-                for j in range(8)
-            ]
-            for i in range(8)
-        ]
-
-        def is_navigable(x: int, y: int) -> bool:
-            return (
-                0 <= x < width
-                and 0 <= y < height
-                and terrain[x][y] in self.NAVIGABLE
-            )
-
-        cells: list[tuple[int, int]] = []
-        index: dict[tuple[int, int], int] = {}
-        for y in range(height):
-            for x in range(width):
-                if is_navigable(x, y):
-                    index[(x, y)] = len(cells)
-                    cells.append((x, y))
-        count = len(cells)
-        if count == 0:
-            return [[0.0] * height for _ in range(width)]
-
-        neighbours: list[list[tuple[int, int]]] = [[] for _ in range(count)]
-        for i, (x, y) in enumerate(cells):
-            for direction, (dx, dy) in enumerate(steps):
-                j = index.get((x + dx, y + dy))
-                if j is not None:
-                    neighbours[i].append((j, direction))
-
-        open_ids = [
-            index[(x, y)]
-            for x in range(width)
-            for y in range(height)
-            if terrain[x][y] == self.ENTRY_EXIT
-        ]
-        if not open_ids:
-            open_ids = [
-                index[(x, y)]
-                for (x, y) in cells
-                if x in (0, width - 1) or y in (0, height - 1)
-            ]
-
-        # Neighbouring exits yield nearly identical directions, so sampling a
-        # regular subset keeps start-up fast without changing the result much.
-        stride = max(1, len(open_ids) // 150)
-        open_ids = open_ids[::stride]
-
-        out_dirs = [0] * count
-        distance = [-1] * count
-
-        for source in open_ids:
-            for i in range(count):
-                distance[i] = -1
-            distance[source] = 0
-            queue: deque[int] = deque([source])
-            while queue:
-                current = queue.popleft()
-                next_distance = distance[current] + 1
-                for neighbour, _ in neighbours[current]:
-                    if distance[neighbour] < 0:
-                        distance[neighbour] = next_distance
-                        queue.append(neighbour)
-
-            for i in range(count):
-                dist = distance[i]
-                if dist <= 0:
-                    continue
-                for neighbour, direction in neighbours[i]:
-                    if distance[neighbour] == dist - 1:
-                        out_dirs[i] |= 1 << direction
-                        break
-
-        agitation = [[0.0] * height for _ in range(width)]
-        for i, (x, y) in enumerate(cells):
-            if terrain[x][y] == self.ENTRY_EXIT:
-                agitation[x][y] = 1.0
-                continue
-
-            directions = [d for d in range(8) if out_dirs[i] >> d & 1]
-            if len(directions) < 2:
-                agitation[x][y] = 0.0
-                continue
-
-            widest = 0.0
-            for a in range(len(directions)):
-                for b in range(a + 1, len(directions)):
-                    diff = angle_diff[directions[a]][directions[b]]
-                    if diff > widest:
-                        widest = diff
-            agitation[x][y] = widest / math.pi
-
-        return agitation
 
     def is_cell_walkable(self, x: int, y: int) -> bool:
         """Return whether ``(x, y)`` is navigable water."""
@@ -930,9 +813,12 @@ class World(Model):
 
     def spawn_boats(self) -> list[Boat]:
         """Spawn scheduled arrivals, retaining boats while the entrance is busy."""
-        self._pending_boat_sizes.extend(
-            self._arrival_schedule.pop(self.steps, ())
+        schedule_step = max(0, self.steps - 1)
+        due_steps = sorted(
+            step for step in self._arrival_schedule if step <= schedule_step
         )
+        for step in due_steps:
+            self._pending_boat_sizes.extend(self._arrival_schedule.pop(step))
 
         spawned = []
         pending_count = len(self._pending_boat_sizes)
@@ -963,6 +849,12 @@ class World(Model):
 
             self.add_boat(boat, position)
             self.boats_spawned += 1
+            interval_index = max(
+                0, (self.steps - 1) // self.STEPS_PER_REVENUE_INTERVAL
+            )
+            while len(self.actual_arrivals_by_interval) <= interval_index:
+                self.actual_arrivals_by_interval.append({1: 0, 2: 0, 3: 0})
+            self.actual_arrivals_by_interval[interval_index][size] += 1
             spawned.append(boat)
             break
         return spawned
@@ -1096,7 +988,6 @@ class World(Model):
                 self._remove_boat(boat)
 
         self._record_revenue()
-        self.steps += 1
         if self.steps >= self.MAX_STEPS:
             self.running = False
 
@@ -1107,7 +998,10 @@ class World(Model):
             current_total - self._last_total_revenue
         )
         self._last_total_revenue = current_total
-        if (self.steps + 1) % self.STEPS_PER_REVENUE_INTERVAL == 0:
+        if (
+            self.steps > 0
+            and self.steps % self.STEPS_PER_REVENUE_INTERVAL == 0
+        ):
             self.revenue_per_interval.append(self.current_interval_revenue)
             self.current_interval_revenue = 0.0
             deposit_revenue = self.deposit_revenue
@@ -1140,13 +1034,28 @@ class World(Model):
                 counts[size][index] += 1
         return counts
 
+    def actual_arrival_counts_per_interval(self) -> dict[int, list[int]]:
+        """Actual spawned boats per 30-minute interval, split by size."""
+        interval_steps = self.STEPS_PER_REVENUE_INTERVAL
+        count = max(
+            1,
+            (self.steps + interval_steps - 1) // interval_steps,
+        )
+        counts = {size: [0] * count for size in (1, 2, 3)}
+        for index, entry in enumerate(self.actual_arrivals_by_interval):
+            if index >= count:
+                break
+            for size in (1, 2, 3):
+                counts[size][index] = entry.get(size, 0)
+        return counts
+
     @property
     def simulation_time(self) -> str:
         """Simulated time in 12-hour format."""
         total_minutes = (
             self.SIMULATION_START_HOUR * 60
             + self.steps * 60 // self.STEPS_PER_HOUR
-        )
+        ) % (24 * 60)
         hours_24, minutes = divmod(total_minutes, 60)
         hours_12 = hours_24 % 12 or 12
         period = "am" if hours_24 < 12 else "pm"
@@ -1245,10 +1154,6 @@ class World(Model):
         if boat.position is None:
             return False
 
-        x, y = boat.position
-        agitation = self.agitation[x][y]
-        efficiency = max(0.2, 1.0 - agitation * 0.8)
-
         serviced = False
         zones: set[str] = set()
         for cell in boat.occupied_cells():
@@ -1257,11 +1162,32 @@ class World(Model):
         # Every deposit tile is an independent station, so a boat only needs
         # to be next to any deposit zone to unload.
         if "deposit" in zones and boat.fish > 0:
-            if self.random.random() < efficiency:
-                unloaded = min(
-                    boat.fish,
-                    max(1, math.ceil(boat.capacity * self.fish_unload_factor)),
+            if boat.unload_duration_minutes is None:
+                minimum, maximum = (
+                    DEFAULT_FISH_UNLOAD_DURATION_MINUTES_BY_SIZE[
+                        boat.size_key
+                    ]
                 )
+                boat.unload_duration_minutes = self.random.uniform(
+                    minimum, maximum
+                )
+                boat.unload_initial_fish = boat.fish
+
+            duration_steps = (
+                boat.unload_duration_minutes
+                * self.STEPS_PER_HOUR
+                / 60
+                * DEFAULT_FISH_UNLOAD_FACTOR
+                / self.fish_unload_factor
+            )
+            progress_per_step = boat.unload_initial_fish / duration_steps
+            boat.unload_progress_kg += progress_per_step
+            unloaded = min(
+                boat.fish,
+                math.floor(boat.unload_progress_kg + 1e-9),
+            )
+            if unloaded:
+                boat.unload_progress_kg -= unloaded
                 boat.fish -= unloaded
                 self.total_fish_deposited += unloaded
                 revenue = unloaded * self.fish_price
@@ -1276,6 +1202,7 @@ class World(Model):
                 serviced = True
 
         if boat.fish <= 0:
+            boat.unload_progress_kg = 0.0
             self._release_deposit_target(boat)
 
         # Only boats whose current objective is refuelling stop for fuel;
@@ -1285,23 +1212,22 @@ class World(Model):
             and "fuel" in zones
             and boat.fuel_ratio < self.fuel_threshold
         ):
-            if self.random.random() < efficiency:
-                refilled = min(
-                    boat.fuel_capacity - boat.fuel,
-                    boat.fuel_capacity * self.fuel_refill_factor,
-                )
-                boat.fuel += refilled
-                self.total_fuel_refilled += refilled
-                fuel_cost = refilled * self.fuel_price
-                self.total_fuel_paid += fuel_cost
-                self.score -= fuel_cost
-                station = self._nearest_station_record(boat, "fuel")
-                if station is not None:
-                    station.units += refilled
-                    station.revenue += fuel_cost
-                    station.service_events += 1
-                    station.boat_names.add(boat.name)
-                serviced = True
+            refilled = min(
+                boat.fuel_capacity - boat.fuel,
+                boat.fuel_capacity * self.fuel_refill_factor,
+            )
+            boat.fuel += refilled
+            self.total_fuel_refilled += refilled
+            fuel_cost = refilled * self.fuel_price
+            self.total_fuel_paid += fuel_cost
+            self.score -= fuel_cost
+            station = self._nearest_station_record(boat, "fuel")
+            if station is not None:
+                station.units += refilled
+                station.revenue += fuel_cost
+                station.service_events += 1
+                station.boat_names.add(boat.name)
+            serviced = True
 
         if serviced:
             self.total_boats_serviced += 1
